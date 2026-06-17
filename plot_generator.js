@@ -5,6 +5,14 @@
 (function () {
   'use strict';
 
+  // ===== §0 Cross-frame aliases =====
+  // Tavern Helper runs this script inside an iframe. To put UI on the main Tavern
+  // page (not the invisible iframe), we must use parent.document, parent.window
+  // and parent.store. Fallbacks keep the code runnable outside an iframe.
+  const doc = (typeof parent !== 'undefined' && parent.document) ? parent.document : document;
+  const win = (typeof parent !== 'undefined' && parent.window) ? parent.window : window;
+  const store = (win && win.localStorage) ? win.localStorage : localStorage;
+
   // ===== §1 Constants =====
   const SCRIPT_ID = 'plotgen';
   const PANEL_ID = `${SCRIPT_ID}-panel`;
@@ -19,7 +27,7 @@
     contextWindow: 10,
     beatCount: 8,
     generatePromptTpl:
-      '请根据以下要求创作一个完整的故事剧情大纲。要求情节连贯，至少包含 {count} 个主要剧情节点。\n\n' +
+      '请根据以下要求创作一个完整的故事剧情大纲。主角名为「{character_name}」。要求情节连贯，至少包含 {count} 个主要剧情节点。\n\n' +
       '用户需求：{prompt}\n\n' +
       '请直接输出大纲内容，不要任何解释。每个剧情节点用一个段落，节点之间用空行分隔。',
     splitPromptTpl:
@@ -27,33 +35,36 @@
       '大纲内容：\n{outline}\n\n' +
       '请直接输出切分后的节点内容，不要任何解释或编号。',
     judgePromptTpl:
-      '你是一个故事节奏分析助手。请阅读以下剧情节点列表和最近的对话记录，判断当前对话所处的剧情节点位置（从 0 开始的索引）。\n\n' +
+      '你是一个故事节奏分析助手。主角名为「{character_name}」。请阅读以下剧情节点列表和最近的对话记录，判断当前对话所处的剧情节点位置（从 0 开始的索引）。\n\n' +
       '剧情节点列表：\n{beats}\n\n' +
       '最近对话记录：\n{messages}\n\n' +
       '请只输出一个数字，表示当前所处的剧情节点索引（0 到 {maxIndex} 之间）。不要输出任何其他内容。',
     advancePromptTpl:
-      '[剧情推进指令]\n当前剧情节点：\n{currentBeat}\n\n请在接下来的对话中自然地推进剧情至以上节点，注意保持人物性格和故事氛围的一致性。',
+      '[剧情推进指令]\n主角：{character_name}\n当前剧情节点：\n{currentBeat}\n\n请在接下来的对话中自然地推进剧情至以上节点，注意保持人物性格和故事氛围的一致性。',
   };
 
   // ===== §2 ST bridge =====
   // All SillyTavern / Tavern Helper coupling lives here.
   // Two symbols (generate, onMessageReceived) are TODOs — confirm on first run.
   const ST = {
+    getContext() {
+      const STg = (typeof parent !== 'undefined' && parent.SillyTavern)
+        || (typeof SillyTavern !== 'undefined' ? SillyTavern : null);
+      return (STg && typeof STg.getContext === 'function') ? STg.getContext() : null;
+    },
+
     getChatId() {
       try {
-        if (typeof SillyTavern !== 'undefined' && SillyTavern.getContext) {
-          return SillyTavern.getContext().chatId || 'default';
-        }
+        const ctx = ST.getContext();
+        return (ctx && ctx.chatId) || 'default';
       } catch (e) {}
       return 'default';
     },
 
     getChatLength() {
       try {
-        if (typeof SillyTavern !== 'undefined' && SillyTavern.getContext) {
-          const ctx = SillyTavern.getContext();
-          return (ctx.chat && ctx.chat.length) || 0;
-        }
+        const ctx = ST.getContext();
+        return (ctx && ctx.chat && ctx.chat.length) || 0;
       } catch (e) {}
       return 0;
     },
@@ -143,7 +154,7 @@
   // ===== §3 Storage =====
   function loadSettings() {
     try {
-      const raw = localStorage.getItem(STORAGE_KEY_SETTINGS);
+      const raw = store.getItem(STORAGE_KEY_SETTINGS);
       if (!raw) return { ...DEFAULT_SETTINGS };
       return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
     } catch (e) {
@@ -152,7 +163,7 @@
   }
 
   function saveSettings(s) {
-    localStorage.setItem(STORAGE_KEY_SETTINGS, JSON.stringify(s));
+    store.setItem(STORAGE_KEY_SETTINGS, JSON.stringify(s));
   }
 
   function defaultChatState() {
@@ -162,12 +173,13 @@
       currentBeatIndex: -1,
       wiEntryUid: null,
       lastTriggerMessageCount: 0,
+      characterName: '',
     };
   }
 
   function loadChatState(chatId) {
     try {
-      const raw = localStorage.getItem(STORAGE_KEY_CHAT_PREFIX + chatId);
+      const raw = store.getItem(STORAGE_KEY_CHAT_PREFIX + chatId);
       if (!raw) return defaultChatState();
       return { ...defaultChatState(), ...JSON.parse(raw) };
     } catch (e) {
@@ -176,7 +188,7 @@
   }
 
   function saveChatState(chatId, state) {
-    localStorage.setItem(STORAGE_KEY_CHAT_PREFIX + chatId, JSON.stringify(state));
+    store.setItem(STORAGE_KEY_CHAT_PREFIX + chatId, JSON.stringify(state));
   }
 
   // ===== §4 Core logic =====
@@ -194,21 +206,23 @@
     return beats;
   }
 
-  async function generateOutlineByAI(userPrompt, settings) {
+  async function generateOutlineByAI(userPrompt, settings, characterName) {
     const prompt = settings.generatePromptTpl
       .replace('{prompt}', userPrompt)
-      .replace(/{count}/g, String(settings.beatCount));
+      .replace(/{count}/g, String(settings.beatCount))
+      .replace(/{character_name}/g, characterName || '主角');
     const response = await ST.generate(prompt);
     return String(response).trim();
   }
 
-  async function judgeCurrentBeat(beats, messages, settings) {
+  async function judgeCurrentBeat(beats, messages, settings, characterName) {
     const beatsList = beats.map((b, i) => `[${i}] ${b}`).join('\n');
     const msgText = messages.map((m) => `${m.name || m.role}: ${m.message}`).join('\n');
     const prompt = settings.judgePromptTpl
       .replace('{beats}', beatsList)
       .replace('{messages}', msgText)
-      .replace('{maxIndex}', String(beats.length - 1));
+      .replace('{maxIndex}', String(beats.length - 1))
+      .replace(/{character_name}/g, characterName || '主角');
     const response = await ST.generate(prompt);
     const match = String(response).match(/\d+/);
     if (!match) return 0;
@@ -216,8 +230,10 @@
     return Math.max(0, Math.min(beats.length - 1, x));
   }
 
-  function buildAdvanceContent(beat, settings) {
-    return settings.advancePromptTpl.replace('{currentBeat}', beat);
+  function buildAdvanceContent(beat, settings, characterName) {
+    return settings.advancePromptTpl
+      .replace('{currentBeat}', beat)
+      .replace(/{character_name}/g, characterName || '主角');
   }
 
   function clampBeatIndex(state) {
@@ -228,19 +244,29 @@
   }
 
   // ===== §5 WI write =====
+  // Default entry config. Position 4 + depth 0 = in-chat insertion at depth 0 (D@0).
+  // addMemo:true makes the `comment` show up as the entry's title in the UI.
   function entryPayload(content) {
     return {
       comment: WI_ENTRY_TAG,
       content,
       constant: true,
-      position: 0,
+      position: 4,
+      depth: 0,
+      role: 0,
       order: 100,
+      probability: 100,
+      selectiveLogic: 0,
       disable: false,
+      addMemo: true,
       key: [],
       keysecondary: [],
     };
   }
 
+  // Single atomic upsert via updateWorldbookWith: find by comment tag, patch if
+  // present, otherwise push a new entry. This replaces the prior find-then-create
+  // pattern which kept creating duplicates whenever the find failed.
   async function writeRollingEntry(state, settings) {
     const book = ST.getChatWorldbook();
     if (!book) throw new Error('当前聊天没有绑定世界书');
@@ -248,15 +274,20 @@
       throw new Error('当前节点索引无效');
     }
     const beat = state.beats[state.currentBeatIndex];
-    const content = buildAdvanceContent(beat, settings);
-    const existing = await ST.findEntryByTag(book, WI_ENTRY_TAG);
-    if (existing) {
-      await ST.updateEntryByTag(book, WI_ENTRY_TAG, { content });
-      state.wiEntryUid = existing.uid;
-    } else {
-      const uid = await ST.createEntry(book, entryPayload(content));
-      state.wiEntryUid = uid;
-    }
+    const content = buildAdvanceContent(beat, settings, state.characterName);
+    let foundUid = null;
+    await updateWorldbookWith(book, (entries) => {
+      const idx = entries.findIndex((e) => e && e.comment === WI_ENTRY_TAG);
+      const payload = entryPayload(content);
+      if (idx >= 0) {
+        foundUid = entries[idx].uid;
+        entries[idx] = { ...entries[idx], ...payload };
+      } else {
+        entries.push(payload);
+      }
+      return entries;
+    }, { render: 'debounced' });
+    state.wiEntryUid = foundUid;
   }
 
   // ===== §6 Auto-trigger =====
@@ -275,7 +306,7 @@
       if (state.beats.length === 0) return;
 
       const messages = await ST.getMessages(settings.contextWindow);
-      const x = await judgeCurrentBeat(state.beats, messages, settings);
+      const x = await judgeCurrentBeat(state.beats, messages, settings, state.characterName);
 
       if (x + 1 > state.beats.length - 1) {
         const choice = await showEndOfOutlineDialog();
@@ -310,8 +341,8 @@
   let activeTab = 'outline';
 
   function injectCSS() {
-    if (document.getElementById(STYLE_ID)) return;
-    const style = document.createElement('style');
+    if (doc.getElementById(STYLE_ID)) return;
+    const style = doc.createElement('style');
     style.id = STYLE_ID;
     style.textContent = `
       #${TOGGLE_BTN_ID} {
@@ -402,17 +433,33 @@
         background: rgba(0,0,0,0.5); z-index: 10000;
       }
     `;
-    document.head.appendChild(style);
+    doc.head.appendChild(style);
   }
 
+  // Inject the toggle into SillyTavern's #extensionsMenu (the wand/cube panel).
+  // Falls back to a floating button at the bottom-right if the menu isn't found
+  // (e.g. extensions panel not yet built).
   function injectToggleButton() {
-    if (document.getElementById(TOGGLE_BTN_ID)) return;
-    const btn = document.createElement('button');
+    if (doc.getElementById(TOGGLE_BTN_ID)) return;
+    const menu = doc.getElementById('extensionsMenu');
+    if (menu) {
+      const item = doc.createElement('div');
+      item.id = TOGGLE_BTN_ID;
+      item.className = 'list-group-item flex-container flexGap5 interactable';
+      item.tabIndex = 0;
+      item.title = '剧情大纲生成器';
+      item.innerHTML = '<div class="fa-solid fa-book extensionsMenuExtensionButton"></div><span>剧情大纲生成器</span>';
+      item.addEventListener('click', togglePanel);
+      menu.appendChild(item);
+      return;
+    }
+    // Fallback: floating button
+    const btn = doc.createElement('button');
     btn.id = TOGGLE_BTN_ID;
     btn.textContent = '📖';
-    btn.title = '剧情大纲生成器';
+    btn.title = '剧情大纲生成器（fallback：未找到 #extensionsMenu）';
     btn.addEventListener('click', togglePanel);
-    document.body.appendChild(btn);
+    doc.body.appendChild(btn);
   }
 
   function togglePanel() {
@@ -433,7 +480,7 @@
   }
 
   function buildPanel() {
-    panelRoot = document.createElement('div');
+    panelRoot = doc.createElement('div');
     panelRoot.id = PANEL_ID;
     panelRoot.innerHTML = `
       <div class="pg-header">
@@ -448,7 +495,7 @@
       <div class="pg-body"></div>
       <div class="pg-status">就绪</div>
     `;
-    document.body.appendChild(panelRoot);
+    doc.body.appendChild(panelRoot);
 
     panelRoot.querySelectorAll('[data-tab]').forEach((btn) => {
       btn.addEventListener('click', () => switchTab(btn.dataset.tab));
@@ -479,16 +526,21 @@
   function renderOutlineTab(body, state, settings) {
     body.innerHTML = `
       <div class="pg-row">
+        <label>主角姓名（用于 AI 提示词替换 {character_name}）：</label>
+        <input type="text" id="pg-char-name" placeholder="例如：李明" />
+      </div>
+      <div class="pg-row">
         <label>故事提示（用于 AI 生成）：</label>
         <textarea id="pg-gen-prompt" rows="2" placeholder="例如：一个发生在赛博朋克城市的侦探故事..."></textarea>
         <button id="pg-btn-generate">🤖 AI 生成大纲</button>
       </div>
       <div class="pg-row">
         <label>大纲内容（可手动编辑）：</label>
-        <textarea id="pg-outline" rows="14"></textarea>
-        <button id="pg-btn-save-outline">💾 保存大纲</button>
+        <textarea id="pg-outline" rows="12"></textarea>
+        <button id="pg-btn-save-outline">💾 保存大纲与主角</button>
       </div>
     `;
+    body.querySelector('#pg-char-name').value = state.characterName || '';
     body.querySelector('#pg-outline').value = state.outline;
     body.querySelector('#pg-btn-generate').addEventListener('click', onGenerateOutline);
     body.querySelector('#pg-btn-save-outline').addEventListener('click', onSaveOutline);
@@ -599,9 +651,9 @@
 
   function showAdvanceDialog(beatIdx, beatText) {
     return new Promise((resolve) => {
-      const backdrop = document.createElement('div');
+      const backdrop = doc.createElement('div');
       backdrop.className = 'pg-backdrop';
-      const dialog = document.createElement('div');
+      const dialog = doc.createElement('div');
       dialog.className = 'pg-dialog';
       dialog.innerHTML = `
         <div class="pg-dialog-body">
@@ -614,8 +666,8 @@
           <button data-act="yes">推进</button>
         </div>
       `;
-      document.body.appendChild(backdrop);
-      document.body.appendChild(dialog);
+      doc.body.appendChild(backdrop);
+      doc.body.appendChild(dialog);
       const close = (v) => { dialog.remove(); backdrop.remove(); resolve(v); };
       dialog.querySelector('[data-act="yes"]').addEventListener('click', () => close(true));
       dialog.querySelector('[data-act="no"]').addEventListener('click', () => close(false));
@@ -625,9 +677,9 @@
 
   function showEndOfOutlineDialog() {
     return new Promise((resolve) => {
-      const backdrop = document.createElement('div');
+      const backdrop = doc.createElement('div');
       backdrop.className = 'pg-backdrop';
-      const dialog = document.createElement('div');
+      const dialog = doc.createElement('div');
       dialog.className = 'pg-dialog';
       dialog.innerHTML = `
         <div class="pg-dialog-body">
@@ -640,8 +692,8 @@
           <button data-act="extend">扩展大纲</button>
         </div>
       `;
-      document.body.appendChild(backdrop);
-      document.body.appendChild(dialog);
+      doc.body.appendChild(backdrop);
+      doc.body.appendChild(dialog);
       const close = (v) => { dialog.remove(); backdrop.remove(); resolve(v); };
       dialog.querySelectorAll('[data-act]').forEach((btn) => {
         btn.addEventListener('click', () => close(btn.dataset.act));
@@ -660,14 +712,14 @@
       dy = e.clientY - rect.top;
       e.preventDefault();
     });
-    document.addEventListener('mousemove', (e) => {
+    doc.addEventListener('mousemove', (e) => {
       if (!dragging) return;
       target.style.left = (e.clientX - dx) + 'px';
       target.style.top = (e.clientY - dy) + 'px';
       target.style.right = 'auto';
       target.style.bottom = 'auto';
     });
-    document.addEventListener('mouseup', () => { dragging = false; });
+    doc.addEventListener('mouseup', () => { dragging = false; });
   }
 
   function escapeHtml(s) {
@@ -682,8 +734,9 @@
       const settings = loadSettings();
       const promptInput = panelRoot.querySelector('#pg-gen-prompt').value.trim();
       if (!promptInput) { setStatus('请先输入故事提示', 'error'); return; }
+      const characterName = panelRoot.querySelector('#pg-char-name').value.trim();
       setStatus('正在生成大纲...', 'info');
-      const outline = await generateOutlineByAI(promptInput, settings);
+      const outline = await generateOutlineByAI(promptInput, settings, characterName);
       panelRoot.querySelector('#pg-outline').value = outline;
       setStatus('大纲生成完成，请检查后点击保存', 'success');
     } catch (e) {
@@ -695,8 +748,9 @@
     const chatId = ST.getChatId();
     const state = loadChatState(chatId);
     state.outline = panelRoot.querySelector('#pg-outline').value;
+    state.characterName = panelRoot.querySelector('#pg-char-name').value.trim();
     saveChatState(chatId, state);
-    setStatus('大纲已保存', 'success');
+    setStatus('大纲与主角姓名已保存', 'success');
   }
 
   function onSplitManual() {
@@ -764,7 +818,7 @@
   function onEditBeat(idx) {
     const chatId = ST.getChatId();
     const state = loadChatState(chatId);
-    const newText = window.prompt('编辑节点内容：', state.beats[idx]);
+    const newText = win.prompt('编辑节点内容：', state.beats[idx]);
     if (newText === null) return;
     state.beats[idx] = newText.trim();
     saveChatState(chatId, state);
@@ -772,7 +826,7 @@
   }
 
   function onDeleteBeat(idx) {
-    if (!confirm(`删除第 ${idx + 1} 幕？`)) return;
+    if (!win.confirm(`删除第 ${idx + 1} 幕？`)) return;
     const chatId = ST.getChatId();
     const state = loadChatState(chatId);
     state.beats.splice(idx, 1);
@@ -795,7 +849,7 @@
   }
 
   function onResetSettings() {
-    if (!confirm('恢复默认设置？')) return;
+    if (!win.confirm('恢复默认设置？')) return;
     saveSettings({ ...DEFAULT_SETTINGS });
     renderActiveTab();
     setStatus('已恢复默认设置', 'success');
@@ -809,25 +863,37 @@
   }
 
   // ===== §10 Init =====
+  function cleanup() {
+    try {
+      const s = doc.getElementById(STYLE_ID);
+      if (s) s.remove();
+      const t = doc.getElementById(TOGGLE_BTN_ID);
+      if (t) t.remove();
+      if (panelRoot) { panelRoot.remove(); panelRoot = null; panelOpen = false; }
+    } catch (e) { console.warn(`[${SCRIPT_ID}] cleanup error:`, e); }
+  }
+
+  function startUI() {
+    injectCSS();
+    injectToggleButton();
+    buildPanel();
+    hidePanel();
+    ST.onMessage(onMessageReceived);
+    ST.onChatChanged(onChatChanged);
+
+    // When the iframe unloads (script disabled, page reload), remove what we injected.
+    window.addEventListener('pagehide', cleanup);
+
+    console.log(`[${SCRIPT_ID}] ready`);
+  }
+
   function init() {
     try {
-      injectCSS();
-      let tries = 0;
-      const timer = setInterval(() => {
-        tries++;
-        if (document.getElementById('send_but')) {
-          clearInterval(timer);
-          injectToggleButton();
-          buildPanel();
-          hidePanel();
-          ST.onMessage(onMessageReceived);
-          ST.onChatChanged(onChatChanged);
-          console.log(`[${SCRIPT_ID}] ready`);
-        } else if (tries > 60) {
-          clearInterval(timer);
-          console.warn(`[${SCRIPT_ID}] ST not detected after 30s; init aborted`);
-        }
-      }, 500);
+      if (doc.readyState === 'loading') {
+        doc.addEventListener('DOMContentLoaded', startUI, { once: true });
+      } else {
+        startUI();
+      }
     } catch (e) {
       console.error(`[${SCRIPT_ID}] init failed:`, e);
     }
